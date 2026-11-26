@@ -1,0 +1,5 @@
+id,reference,currency,amount_minor,booked_on
+l-01,checkout-01,USD,1250,2026-01-03
+l-02,checkout-02,USD,800,2026-01-03
+l-04,checkout-04,USD,900,2026-01-03
+l-05,checkout-05,USD,200,2026-01-03
