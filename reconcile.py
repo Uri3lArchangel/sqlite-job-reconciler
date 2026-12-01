@@ -8,14 +8,14 @@ import json
 import re
 import sqlite3
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date
 from pathlib import Path
 from typing import TextIO
 
 HEADER = ["id", "reference", "currency", "amount_minor", "booked_on"]
 SOURCES = ("payment", "ledger")
-SCHEMA = """
+SCHEMA = ("""
 CREATE TABLE IF NOT EXISTS entries (
     source TEXT NOT NULL CHECK (source IN ('payment', 'ledger')),
     id TEXT NOT NULL,
@@ -24,10 +24,9 @@ CREATE TABLE IF NOT EXISTS entries (
     amount_minor INTEGER NOT NULL CHECK (typeof(amount_minor) = 'integer'),
     booked_on TEXT NOT NULL,
     PRIMARY KEY (source, id)
-) WITHOUT ROWID;
+) WITHOUT ROWID""", """
 CREATE INDEX IF NOT EXISTS reconciliation_order
-    ON entries(currency, reference, source, id);
-"""
+    ON entries(currency, reference, source, id)""")
 SIGNED_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]{0,18})")
 CURRENCY = re.compile(r"[A-Z]{3}")
 DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
@@ -66,16 +65,43 @@ def parse(row: list[str]) -> tuple[str, str, str, int, str]:
     return entry_id, reference, currency, units, booked_on
 
 
+@contextmanager
+def import_transaction(db: sqlite3.Connection):
+    """Keep one feed atomic without committing the caller's transaction."""
+    nested = db.in_transaction
+    if nested:
+        db.execute("SAVEPOINT reconcile_import")
+    else:
+        # Reserve the writer before checking identities or inserting rows.
+        db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        db.execute("RELEASE SAVEPOINT reconcile_import" if nested else "COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            if nested:
+                db.execute("ROLLBACK TO SAVEPOINT reconcile_import")
+                db.execute("RELEASE SAVEPOINT reconcile_import")
+            else:
+                db.execute("ROLLBACK")
+        raise
+
+
 def import_csv(db: sqlite3.Connection, source: str, stream: TextIO) -> dict:
     if source not in SOURCES:
         raise InputError("invalid source")
     reader = csv.reader(stream, strict=True)
-    db.executescript(SCHEMA)
+    # Standalone imports preserve the CLI's empty initialized database on
+    # input failure. Nested imports keep schema changes in the caller's scope.
+    nested = db.in_transaction
+    if not nested:
+        for statement in SCHEMA:
+            db.execute(statement)
     inserts = replays = 0
-    # Acquire the write reservation up front so readers of an identity and
-    # later inserts cannot race with another importer.
-    db.execute("BEGIN IMMEDIATE")
-    with db:
+    with import_transaction(db):
+        if nested:
+            for statement in SCHEMA:
+                db.execute(statement)
         try:
             if next(reader, None) != HEADER:
                 raise InputError("expected header: " + ",".join(HEADER))
