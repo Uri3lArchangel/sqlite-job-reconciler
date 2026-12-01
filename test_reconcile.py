@@ -1,4 +1,5 @@
 import csv
+import io
 import json
 import sqlite3
 import subprocess
@@ -6,6 +7,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from reconcile import InputError, import_csv
 
 SCRIPT = Path(__file__).with_name("reconcile.py")
 HEADER = "id,reference,currency,amount_minor,booked_on".split(",")
@@ -115,6 +118,32 @@ class ReconcileCLI(unittest.TestCase):
         self.assertEqual(sorted(results), [(0, 150), (150, 0)])
         with sqlite3.connect(self.database) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM entries").fetchone(), (150,))
+
+    def test_successful_nested_import_does_not_commit_outer_transaction(self):
+        self.run_cli("import", "payment", self.feed("first", self.record("p1", "a", 10)))
+        with sqlite3.connect(self.database) as writer, sqlite3.connect(self.database) as observer:
+            writer.execute("BEGIN")
+            writer.execute("UPDATE entries SET amount_minor = 20 WHERE id = 'p1'")
+            feed = io.StringIO(",".join(HEADER) + "\np2,b,USD,30,2026-02-28\n")
+            self.assertEqual(import_csv(writer, "payment", feed)["inserted"], 1)
+            self.assertTrue(writer.in_transaction)
+            self.assertEqual(observer.execute("SELECT id, amount_minor FROM entries").fetchall(), [("p1", 10)])
+            writer.rollback()
+            self.assertEqual(writer.execute("SELECT id, amount_minor FROM entries").fetchall(), [("p1", 10)])
+
+    def test_failed_nested_import_rolls_back_only_the_feed(self):
+        self.run_cli("import", "payment", self.feed("first", self.record("p1", "a", 10)))
+        with sqlite3.connect(self.database) as writer, sqlite3.connect(self.database) as observer:
+            writer.execute("BEGIN")
+            writer.execute("UPDATE entries SET amount_minor = 20 WHERE id = 'p1'")
+            feed = io.StringIO(",".join(HEADER) + "\np2,b,USD,30,2026-02-28\np1,a,USD,99,2026-02-28\n")
+            with self.assertRaisesRegex(InputError, "conflicting record"):
+                import_csv(writer, "payment", feed)
+            self.assertTrue(writer.in_transaction)
+            self.assertEqual(writer.execute("SELECT id, amount_minor FROM entries").fetchall(), [("p1", 20)])
+            self.assertEqual(observer.execute("SELECT id, amount_minor FROM entries").fetchall(), [("p1", 10)])
+            writer.commit()
+            self.assertEqual(observer.execute("SELECT id, amount_minor FROM entries").fetchall(), [("p1", 20)])
 
     def test_report_does_not_create_a_database(self):
         self.run_cli("report", expected=2)
