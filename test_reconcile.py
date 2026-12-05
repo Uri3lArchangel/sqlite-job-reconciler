@@ -102,6 +102,35 @@ class ReconcileCLI(unittest.TestCase):
             ("NGN", "ledger_only"), ("USD", "ambiguous"),
         ])
 
+    def test_report_currency_and_reference_preserve_groups(self):
+        ref = "refund ' %"
+        self.run_cli("import", "payment", self.feed(
+            "p", self.record("p1", ref, 90), self.record("p2", ref, 10, "EUR"),
+            self.record("p3", "other", 5),
+        ))
+        self.run_cli("import", "ledger", self.feed(
+            "l", self.record("l1", ref, 80), self.record("l2", ref, 10, "EUR"),
+        ))
+        all_rows = [json.loads(line) for line in self.run_cli("report").stdout.splitlines()]
+        usd_rows = [json.loads(line) for line in self.run_cli("report", "--currency", "USD").stdout.splitlines()]
+        self.assertEqual(usd_rows, [r for r in all_rows if r["currency"] == "USD"])
+        one = json.loads(self.run_cli("report", "--currency", "USD", "--reference", ref).stdout)
+        self.assertEqual(one, next(r for r in usd_rows if r["reference"] == ref))
+        self.assertEqual(one["delta_minor"], "10")
+        self.assertEqual(self.run_cli("report", "--currency", "USD", "--reference", "absent").stdout, "")
+
+    def test_report_rejects_invalid_or_unscoped_reference(self):
+        for options, hint in [
+            (("--reference", "x"), "requires --currency"),
+            (("--currency", "usd"), "three uppercase ASCII letters"),
+            (("--currency", "USD", "--reference", " x"), "reference must be"),
+        ]:
+            with self.subTest(options=options):
+                result = self.run_cli("report", *options, expected=2)
+                self.assertIn(hint, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertFalse(self.database.exists())
+
     def test_two_concurrent_identical_imports(self):
         feed = self.feed("parallel", *(self.record(f"p{i}", "a", i) for i in range(150)))
         with subprocess.Popen(self.command("import", "payment", feed), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p1:

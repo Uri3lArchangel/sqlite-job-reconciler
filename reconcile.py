@@ -102,12 +102,28 @@ def import_csv(db: sqlite3.Connection, source: str, stream: TextIO) -> dict:
     return {"inserted": inserts, "replayed": replays, "source": source}
 
 
-def report(db: sqlite3.Connection):
-    """Yield ordered groups from one SQLite read snapshot."""
-    cursor = db.execute(
-        """SELECT currency, reference, source, id, amount_minor, booked_on
-        FROM entries ORDER BY currency, reference, source, id"""
-    )
+def validate_report_scope(currency: str | None, reference: str | None) -> None:
+    if currency is not None and not CURRENCY.fullmatch(currency):
+        raise InputError("currency must be three uppercase ASCII letters")
+    if reference is not None:
+        if currency is None:
+            raise InputError("--reference requires --currency")
+        if not TOKEN.fullmatch(reference) or reference != reference.strip():
+            raise InputError("reference must be 1–128 characters with no surrounding space or control characters")
+
+def report(db: sqlite3.Connection, *, currency: str | None = None,
+           reference: str | None = None):
+    """Yield ordered groups from one SQLite read snapshot, optionally scoped."""
+    validate_report_scope(currency, reference)
+    query = "SELECT currency, reference, source, id, amount_minor, booked_on FROM entries"
+    parameters: tuple[str, ...] = ()
+    if currency is not None:
+        query += " WHERE currency = ?"
+        parameters = (currency,)
+        if reference is not None:
+            query += " AND reference = ?"
+            parameters += (reference,)
+    cursor = db.execute(query + " ORDER BY currency, reference, source, id", parameters)
     for (currency, reference), group in groupby(cursor, key=lambda row: row[:2]):
         sides: dict[str, list[dict]] = {s: [] for s in SOURCES}
         for _, _, source, entry_id, units, booked_on in group:
@@ -147,15 +163,22 @@ def cli(argv: list[str] | None = None) -> int:
     importer = commands.add_parser("import", help="atomically import one CSV")
     importer.add_argument("source", choices=SOURCES)
     importer.add_argument("file", type=Path)
-    commands.add_parser("report", help="emit a deterministic NDJSON report")
+    reporter = commands.add_parser("report", help="emit a deterministic NDJSON report")
+    reporter.add_argument("--currency", help="limit the report to one currency, e.g. USD")
+    reporter.add_argument("--reference", help="limit to one exact reference within --currency")
     args = parser.parse_args(argv)
+    if args.command == "report":
+        try:
+            validate_report_scope(args.currency, args.reference)
+        except InputError as exc:
+            reporter.error(str(exc))
     try:
         with closing(connect(args.db, readonly=args.command == "report")) as db:
             if args.command == "import":
                 with args.file.open("r", encoding="utf-8-sig", newline="") as stream:
                     print(json.dumps(import_csv(db, args.source, stream), sort_keys=True))
             else:
-                for row in report(db):
+                for row in report(db, currency=args.currency, reference=args.reference):
                     print(json.dumps(row, sort_keys=True))
     except BrokenPipeError:
         return 1

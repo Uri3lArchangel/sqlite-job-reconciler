@@ -15,6 +15,18 @@ python3 -m unittest -v
 
 The five sample references produce `matched`, `amount_mismatch`, `payment_only`, `ambiguous`, and `ledger_only`, in that order. Run either import twice to see replay counts instead of duplicate rows.
 
+To inspect one currency or one exact currency/reference group without scanning
+unrelated currencies:
+
+```sh
+python3 reconcile.py --db demo.sqlite report --currency USD
+python3 reconcile.py --db demo.sqlite report --currency USD --reference invoice-42
+```
+
+A reference requires its currency because matching is currency-scoped. The
+filters apply to both sources before grouping, preserve NDJSON ordering and
+precision, and print nothing if no groups match. The default report is unchanged.
+
 ## Data contract and decisions
 
 - CSV columns: `id,reference,currency,amount_minor,booked_on`. IDs must be stable within a source. A shared reference identifies a reconciliation group **within a currency**, not an individual entry. Booking dates are evidence, not matching criteria.
